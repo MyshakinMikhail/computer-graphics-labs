@@ -25,7 +25,7 @@ Options parse_options(int argc, char** argv) {
 #if LAB_NUMBER >= 2
             options.exercise=true;
 #else
-            throw std::runtime_error("--exercise is available in lab2 and lab3");
+            throw std::runtime_error("--exercise is available starting with lab2");
 #endif
         } else throw std::runtime_error("Usage: lab"+std::to_string(LAB_NUMBER)+" [--frames N] [--exercise]");
     }
@@ -54,7 +54,7 @@ int main(int argc,char** argv) {
     try {
         if(!ImGui_ImplGlfw_InitForVulkan(window,true))throw std::runtime_error("Cannot initialize ImGui/GLFW");
         backend_ready=true;
-        if(!graphics::internal::initialize(window))throw std::runtime_error("Cannot initialize Vulkan");
+        if(!graphics::internal::initialize(window, LAB_NUMBER == 4))throw std::runtime_error("Cannot initialize Vulkan");
         graphics_ready=true;
         if(!application::initialize())throw std::runtime_error("Cannot initialize laboratory");
         app_ready=true;

@@ -49,13 +49,19 @@ function(add_lab NUMBER)
     endif()
     file(GLOB SHADERS CONFIGURE_DEPENDS labs/${LAB}/shaders/*.vert labs/${LAB}/shaders/*.frag)
     file(GLOB SHADER_INCLUDES CONFIGURE_DEPENDS labs/${LAB}/shaders/*.glsl)
+    if(NUMBER EQUAL 4)
+        set(TEXTURE_SHADERS ${CMAKE_CURRENT_SOURCE_DIR}/labs/lab3/shaders)
+        list(APPEND SHADERS ${TEXTURE_SHADERS}/lit.vert ${TEXTURE_SHADERS}/lit.frag
+            ${TEXTURE_SHADERS}/unlit.vert ${TEXTURE_SHADERS}/unlit.frag)
+        list(APPEND SHADER_INCLUDES ${TEXTURE_SHADERS}/scene.glsl)
+    endif()
     set(BINARIES)
     foreach(SHADER IN LISTS SHADERS)
         get_filename_component(NAME ${SHADER} NAME)
         set(BINARY ${CMAKE_CURRENT_BINARY_DIR}/shaders/${LAB}/${NAME}.spv)
         add_custom_command(OUTPUT ${BINARY}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/shaders/${LAB}
-            COMMAND ${GLSLC} --target-env=vulkan1.1 -I${CMAKE_CURRENT_SOURCE_DIR}/labs/${LAB}/shaders ${SHADER} -o ${BINARY}
+            COMMAND ${GLSLC} --target-env=vulkan1.1 -DLAB_NUMBER=${NUMBER} -I${CMAKE_CURRENT_SOURCE_DIR}/labs/${LAB}/shaders ${SHADER} -o ${BINARY}
             DEPENDS ${SHADER} ${SHADER_INCLUDES}
             COMMENT "Compiling ${LAB}/${NAME}"
             VERBATIM)
@@ -67,8 +73,13 @@ endfunction()
 add_lab(1)
 add_lab(2)
 add_lab(3)
-target_include_directories(lab3 SYSTEM PRIVATE third_party/stb)
-target_compile_definitions(lab3 PRIVATE LAB_TEXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/labs/lab3/textures")
+add_lab(4)
+target_sources(lab4 PRIVATE labs/lab3/source/renderer.cpp labs/lab3/source/scene.cpp labs/lab3/source/image.cpp)
+target_include_directories(lab4 PRIVATE labs/lab3/source)
+foreach(LAB IN ITEMS lab3 lab4)
+    target_include_directories(${LAB} SYSTEM PRIVATE third_party/stb)
+    target_compile_definitions(${LAB} PRIVATE LAB_TEXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/labs/lab3/textures")
+endforeach()
 
 if(BUILD_TESTING)
     add_executable(lab2_scene_tests labs/lab2/tests/scene_tests.cpp labs/lab2/source/scene.cpp)
@@ -84,4 +95,10 @@ if(BUILD_TESTING)
         LAB_TEXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/labs/lab3/textures")
     target_link_libraries(lab3_scene_tests PRIVATE glm::glm)
     add_test(NAME lab3_scene COMMAND lab3_scene_tests)
+    add_executable(lab4_shadow_tests labs/lab4/tests/shadow_tests.cpp
+        labs/lab4/source/shadow_scene.cpp labs/lab3/source/scene.cpp)
+    target_include_directories(lab4_shadow_tests PRIVATE labs/lab4/source labs/lab3/source)
+    target_compile_definitions(lab4_shadow_tests PRIVATE GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
+    target_link_libraries(lab4_shadow_tests PRIVATE glm::glm)
+    add_test(NAME lab4_shadows COMMAND lab4_shadow_tests)
 endif()

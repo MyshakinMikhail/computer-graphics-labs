@@ -1,6 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "scene.glsl"
+#if LAB_NUMBER == 4
+#include "shadows.glsl"
+#endif
 layout(location = 0) in vec3 worldPosition;
 layout(location = 1) in vec3 worldNormal;
 layout(location = 2) in vec2 textureUV;
@@ -62,8 +65,12 @@ void main() {
     vec3 N = safeNormalize(worldNormal);
     vec3 V = safeNormalize(scene.cameraPosition.xyz - worldPosition);
     vec3 color = diffuseAlbedo * scene.ambient.rgb * scene.ambient.w;
-    color += blinnPhong(N, V, -scene.directionalDirection.xyz,
-                        scene.directionalColor.rgb * scene.directionalColor.w);
+    float sun = scene.directionalColor.w;
+#if LAB_NUMBER == 4
+    if (shadows.enabled.x != 0u)
+        sun *= visibility(sunDepth, shadows.lightVP[0], worldPosition);
+#endif
+    color += blinnPhong(N, V, -scene.directionalDirection.xyz, scene.directionalColor.rgb * sun);
     for (uint i = 0; i < scene.lightCounts.x; ++i) {
         PointLight light = points[i];
         vec3 delta = light.position.xyz - worldPosition;
@@ -82,6 +89,10 @@ void main() {
         float cone = width < 1e-6 ? step(light.outer.x, theta)
                                  : clamp((theta - light.outer.x) / width, 0.0, 1.0);
         float attenuation = cone / max(dot(delta, delta), 0.01);
+#if LAB_NUMBER == 4
+        if (i == 0u && shadows.enabled.y != 0u && cone > 0.0)
+            attenuation *= visibility(spotDepth, shadows.lightVP[1], worldPosition);
+#endif
         color += blinnPhong(N, V, L, light.colorIntensity.rgb * light.colorIntensity.w * attenuation);
     }
     // Emission bypasses Blinn-Phong and remains visible with every light disabled.

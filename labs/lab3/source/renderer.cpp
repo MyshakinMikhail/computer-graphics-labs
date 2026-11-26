@@ -1,5 +1,8 @@
 #include "renderer.hpp"
 #include "image.hpp"
+#if LAB_NUMBER == 4
+#include "shadow_maps.hpp"
+#endif
 #include <glm/gtc/matrix_transform.hpp>
 #include <algorithm>
 #include <array>
@@ -30,6 +33,11 @@ struct MarkerPush { glm::mat4 mvp; glm::vec4 color; };
 static_assert(sizeof(MarkerPush) == 80);
 Buffer scene_buffer, point_buffer, spot_buffer, model_buffer, line_buffer, line_staging;
 Geometry octahedron, cube, floor;
+#if LAB_NUMBER == 4
+lab4::ShadowMaps shadow_maps;
+Buffer shadow_buffer;
+VkPipeline shadow_pipeline{};
+#endif
 std::vector<Texture> textures;
 std::vector<VkDescriptorSet> material_sets;
 VkSampler sampler = VK_NULL_HANDLE;
@@ -238,9 +246,15 @@ bool create_descriptors(size_t object_count) {
     const VkDescriptorSetLayoutBinding scene_bindings[] = {
         {0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
         {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
-        {2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}};
+        {2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+#if LAB_NUMBER == 4
+        {3,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+        {4,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
+        {5,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1,VK_SHADER_STAGE_FRAGMENT_BIT,nullptr}
+#endif
+    };
     const VkDescriptorSetLayoutCreateInfo scene_info{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount=3,.pBindings=scene_bindings};
+        .bindingCount=uint32_t(std::size(scene_bindings)),.pBindings=scene_bindings};
     if(vkCreateDescriptorSetLayout(device,&scene_info,nullptr,&scene_layout)!=VK_SUCCESS) return false;
     const VkDescriptorSetLayoutBinding material_bindings[] = {
         {0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,nullptr},
@@ -251,9 +265,9 @@ bool create_descriptors(size_t object_count) {
         .bindingCount=4,.pBindings=material_bindings};
     if(vkCreateDescriptorSetLayout(device,&model_info,nullptr,&model_layout)!=VK_SUCCESS) return false;
     const auto count=uint32_t(material_files().size());
-    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1},
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,LAB_NUMBER == 4 ? 2u : 1u},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,count},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,3*count}};
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,3*count + (LAB_NUMBER == 4 ? 2u : 0u)}};
     const VkDescriptorPoolCreateInfo pool_info{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets=count+1,.poolSizeCount=4,.pPoolSizes=sizes};
     if(vkCreateDescriptorPool(device,&pool_info,nullptr,&descriptor_pool)!=VK_SUCCESS) return false;
@@ -267,6 +281,19 @@ bool create_descriptors(size_t object_count) {
     material_sets.assign(sets.begin()+1,sets.end());
     if(!create_buffer(scene_buffer,sizeof(SceneUniform),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return false;
     bind_buffer(scene_set,0,scene_buffer,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+#if LAB_NUMBER == 4
+    shadow_maps.create();
+    if (!create_buffer(shadow_buffer, sizeof(lab4::ShadowUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return false;
+    bind_buffer(scene_set, 3, shadow_buffer, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    for (uint32_t i = 0; i < shadow_maps.maps.size(); ++i) {
+        const VkDescriptorImageInfo image{shadow_maps.sampler, shadow_maps.maps[i].view,
+                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = scene_set, .dstBinding = 4 + i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image};
+        vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+    }
+#endif
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(graphics::internal::context.physical_device,&properties);
     model_stride=uniform_stride(sizeof(ModelUniform),size_t(properties.limits.minUniformBufferOffsetAlignment));
@@ -306,12 +333,17 @@ bool create_descriptors(size_t object_count) {
              <<", stride="<<model_stride<<", alignment="<<properties.limits.minUniformBufferOffsetAlignment<<'\n';
     return true;
 }
-bool create_pipeline(VkPipeline& pipeline, VkPipelineLayout layout, bool lit, bool lines) {
+enum class PipelineKind { Textured, Marker, Lines, Shadow };
+bool create_pipeline(VkPipeline& pipeline, VkPipelineLayout layout, PipelineKind kind,
+                     VkFormat depth_format = VK_FORMAT_UNDEFINED) {
+    const bool shadow = kind == PipelineKind::Shadow;
+    const bool lit = kind == PipelineKind::Textured;
+    const bool lines = kind == PipelineKind::Lines;
     const auto& ctx = graphics::internal::context;
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
     try {
-        vert = load_shader(lit ? "lit.vert" : "unlit.vert");
-        frag = load_shader(lit ? "lit.frag" : "unlit.frag");
+        vert = load_shader(shadow ? "shadow.vert" : lit ? "lit.vert" : "unlit.vert");
+        if (!shadow) frag = load_shader(lit ? "lit.frag" : "unlit.frag");
     } catch (...) {
         if (vert) vkDestroyShaderModule(ctx.device,vert,nullptr);
         throw;
@@ -331,20 +363,23 @@ bool create_pipeline(VkPipeline& pipeline, VkPipelineLayout layout, bool lit, bo
         .topology=lines?VK_PRIMITIVE_TOPOLOGY_LINE_LIST:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
     const VkPipelineViewportStateCreateInfo viewport{.sType=VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,.viewportCount=1,.scissorCount=1};
     const VkPipelineRasterizationStateCreateInfo raster{.sType=VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .polygonMode=VK_POLYGON_MODE_FILL,.cullMode=VK_CULL_MODE_NONE,.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE,.lineWidth=1};
+        .polygonMode=VK_POLYGON_MODE_FILL,.cullMode=VK_CULL_MODE_NONE,.frontFace=VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .depthBiasEnable=shadow ? VK_TRUE : VK_FALSE,.lineWidth=1};
     const VkPipelineMultisampleStateCreateInfo samples{.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT};
     const VkPipelineDepthStencilStateCreateInfo depth{.sType=VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
         .depthTestEnable=VK_TRUE,.depthWriteEnable=lines?VK_FALSE:VK_TRUE,.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL};
     const VkPipelineColorBlendAttachmentState attachment{.colorWriteMask=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|VK_COLOR_COMPONENT_B_BIT|VK_COLOR_COMPONENT_A_BIT};
     const VkPipelineColorBlendStateCreateInfo blend{.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-        .attachmentCount=1,.pAttachments=&attachment};
-    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR};
-    const VkPipelineDynamicStateCreateInfo dynamic{.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,.dynamicStateCount=2,.pDynamicStates=states};
+        .attachmentCount=shadow ? 0u : 1u,.pAttachments=shadow ? nullptr : &attachment};
+    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_DEPTH_BIAS};
+    const VkPipelineDynamicStateCreateInfo dynamic{.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,.dynamicStateCount=shadow ? 3u : 2u,.pDynamicStates=states};
+    const VkPipelineRenderingCreateInfo rendering{.sType=VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .depthAttachmentFormat=depth_format};
     const VkGraphicsPipelineCreateInfo info{.sType=VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-        .stageCount=2,.pStages=stages,.pVertexInputState=&vertex,.pInputAssemblyState=&assembly,
+        .pNext=shadow ? &rendering : nullptr, .stageCount=shadow ? 1u : 2u,.pStages=stages,.pVertexInputState=&vertex,.pInputAssemblyState=&assembly,
         .pViewportState=&viewport,.pRasterizationState=&raster,.pMultisampleState=&samples,
         .pDepthStencilState=&depth,.pColorBlendState=&blend,.pDynamicState=&dynamic,
-        .layout=layout,.renderPass=ctx.render_pass,.subpass=0};
+        .layout=layout,.renderPass=shadow ? VK_NULL_HANDLE : ctx.render_pass,.subpass=0};
     const bool ok = vkCreateGraphicsPipelines(ctx.device,VK_NULL_HANDLE,1,&info,nullptr,&pipeline)==VK_SUCCESS;
     vkDestroyShaderModule(ctx.device,vert,nullptr);
     vkDestroyShaderModule(ctx.device,frag,nullptr);
@@ -402,8 +437,11 @@ bool initialize(const Scene& scene) {
     const VkPipelineLayoutCreateInfo unlit_info{.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .pushConstantRangeCount=1,.pPushConstantRanges=&range};
     if(ok) ok=vkCreatePipelineLayout(device,&unlit_info,nullptr,&unlit_layout)==VK_SUCCESS;
-    if(ok) ok=create_pipeline(lit_pipeline,lit_layout,true,false) && create_pipeline(marker_pipeline,unlit_layout,false,false) &&
-              create_pipeline(line_pipeline,unlit_layout,false,true);
+    if(ok) ok=create_pipeline(lit_pipeline,lit_layout,PipelineKind::Textured) && create_pipeline(marker_pipeline,unlit_layout,PipelineKind::Marker) &&
+              create_pipeline(line_pipeline,unlit_layout,PipelineKind::Lines);
+#if LAB_NUMBER == 4
+    if (ok) ok = create_pipeline(shadow_pipeline, unlit_layout, PipelineKind::Shadow, shadow_maps.format);
+#endif
     return ok;
 }
 void shutdown() {
@@ -412,6 +450,11 @@ void shutdown() {
     for(auto p:{lit_pipeline,marker_pipeline,line_pipeline}) if(p) vkDestroyPipeline(ctx.device,p,nullptr);
     for(auto p:{lit_layout,unlit_layout}) if(p) vkDestroyPipelineLayout(ctx.device,p,nullptr);
     if(descriptor_pool) vkDestroyDescriptorPool(ctx.device,descriptor_pool,nullptr);
+#if LAB_NUMBER == 4
+    vkDestroyPipeline(ctx.device, shadow_pipeline, nullptr);
+    shadow_maps.destroy();
+    destroy_buffer(shadow_buffer);
+#endif
     for(auto p:{scene_layout,model_layout}) if(p) vkDestroyDescriptorSetLayout(ctx.device,p,nullptr);
     if(sampler) vkDestroySampler(ctx.device,sampler,nullptr);
     for(const auto& texture:textures) {
@@ -423,7 +466,7 @@ void shutdown() {
     for(auto* b:{&scene_buffer,&point_buffer,&spot_buffer,&model_buffer,&line_buffer,&line_staging,
         &octahedron.vertices,&octahedron.indices,&cube.vertices,&cube.indices,&floor.vertices,&floor.indices}) destroy_buffer(*b);
 }
-void render(const graphics::internal::FrameData& frame,const Scene& scene) {
+void render(const graphics::internal::FrameData& frame,const RenderScene& scene) {
     if(!frame.command_buffer||!frame.framebuffer) return;
     if(!ensure_storage(point_buffer,points_capacity,scene.points.size(),sizeof(PointGPU),1) ||
        !ensure_storage(spot_buffer,spots_capacity,scene.spots.size(),sizeof(SpotGPU),2))
@@ -473,6 +516,25 @@ void render(const graphics::internal::FrameData& frame,const Scene& scene) {
         vkCmdCopyBuffer(command,line_staging.handle,line_buffer.handle,1,&copy);
         vertex_barrier(command);
     }
+#if LAB_NUMBER == 4
+    const auto shadows = scene.shadow_uniform();
+    upload(shadow_buffer, &shadows, sizeof(shadows));
+    for (size_t index = 0; index < shadow_maps.maps.size(); ++index) {
+        shadow_maps.begin(command, index);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline);
+        vkCmdSetDepthBias(command, scene.constant_bias, 0.0f, scene.slope_bias);
+        for (const auto& object : scene.objects) {
+            if (object.floor && !scene.show_floor) continue;
+            const auto& mesh = object.floor ? floor : octahedron;
+            bind_geometry(command, mesh);
+            const auto mvp = shadows.light_vp[index] * object.model(scene.angle);
+            vkCmdPushConstants(command, unlit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(mvp), &mvp);
+            vkCmdDrawIndexed(command, mesh.count, 1, 0, 0, 0);
+        }
+        shadow_maps.end(command, index);
+    }
+#endif
     const VkClearValue clear[]{{.color={{0.018f,0.025f,0.045f,1}}},{.depthStencil={1,0}}};
     const VkRenderPassBeginInfo pass{.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass=ctx.render_pass,.framebuffer=frame.framebuffer,.renderArea={{0,0},ctx.swapchain_extent},
